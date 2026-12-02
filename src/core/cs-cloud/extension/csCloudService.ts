@@ -8,6 +8,7 @@ import which from "which"
 import crossSpawn from "cross-spawn"
 import * as vscode from "vscode"
 import { getAssistantUIConfig } from "./config"
+import { serverUrlPaths } from "./csCloudPaths"
 
 export type CsCloudServiceState = "idle" | "loading" | "running" | "error"
 export type CsCloudProcessOwner = "extension" | "external"
@@ -16,7 +17,14 @@ export type CsCloudConnectionSource =
 	| "serverUrlFile"
 	| "bundledBinary"
 	| "cliStatus"
+	| "cliStart"
 	| "cliRestart"
+
+/** Overridable readiness timeouts, mainly so tests don't wait real seconds. */
+export interface CsCloudServiceOptions {
+	spawnReadyTimeoutMs?: number
+	cliStartReadyTimeoutMs?: number
+}
 
 type CsCloudConnectionRefreshOperation = {
 	logBranch: string
@@ -30,7 +38,7 @@ type CsCloudConnectionRefreshOperation = {
 /**
  * cs-cloud service manager.
  *
- * Discovery: configuredUrl → server_url file → bundled binary → CLI status → error
+ * Discovery: configuredUrl → server_url file → bundled binary → CLI status → CLI start → error
  * Crash detection: process exit, heartbeat (15s × 3), file watcher
  * Auto recovery: extension-owned process retries 3x with exponential backoff
  * Events: "crashed" { reason }, "urlChanged" { url }
@@ -43,9 +51,10 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 	lastCrashReason?: string
 	startupFailureReason?: string
 	startupFailureIsUninstallCsc = false
+	startupFailureIsNotRunning = false
 
 	private baseUrl: string | undefined
-	private watcher: fs.FSWatcher | undefined
+	private watchers: fs.FSWatcher[] = []
 	private operationPromise?: Promise<string>
 	private childProcess?: ReturnType<typeof crossSpawn>
 	private healthCheckTimer?: ReturnType<typeof setInterval>
@@ -57,7 +66,20 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 	private readonly MAX_AUTO_RECONNECTS = 3
 	private readonly RESTART_READY_TIMEOUT = 30_000
 
-	constructor(private readonly outputChannel: vscode.OutputChannel) {
+	// A cold daemon boots in ~2s, but an auto-upgrade restart cycle can take
+	// 30-60s; giving up after 5s surfaced a false "startup failed" error page.
+	private get spawnReadyTimeoutMs(): number {
+		return this.options.spawnReadyTimeoutMs ?? 30_000
+	}
+
+	private get cliStartReadyTimeoutMs(): number {
+		return this.options.cliStartReadyTimeoutMs ?? 30_000
+	}
+
+	constructor(
+		private readonly outputChannel: vscode.OutputChannel,
+		private readonly options: CsCloudServiceOptions = {},
+	) {
 		super()
 	}
 
@@ -72,7 +94,7 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 	}
 
 	private get serverUrlPath(): string {
-		return path.join(os.homedir(), ".costrict", "cs-cloud", "server_url")
+		return serverUrlPaths().join(" → ")
 	}
 
 	private get bundledBinPath(): string {
@@ -101,6 +123,7 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 			this.lastCrashReason = undefined
 			this.startupFailureReason = undefined
 			this.startupFailureIsUninstallCsc = false
+			this.startupFailureIsNotRunning = false
 			this.startWatching()
 			this.startHealthCheck()
 			this.log(0, "ensureStarted", `✓ Started successfully → ${url}`)
@@ -109,6 +132,7 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 			this.state = "error"
 			this.startupFailureReason = err instanceof Error ? err.message : String(err)
 			this.startupFailureIsUninstallCsc = isUninstallCscError(err)
+			this.startupFailureIsNotRunning = isServiceNotRunningError(err)
 			this.log(0, "ensureStarted", `✗ Startup failed: ${this.startupFailureReason}`)
 			throw err
 		} finally {
@@ -155,11 +179,15 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 		const hasBin = fs.existsSync(this.bundledBinPath)
 		this.log(3, "bundledBin", `Checking binary: ${this.bundledBinPath} → ${hasBin ? "exists" : "not found"}`)
 
-		if (hasBin) {
+		if (hasBin && !config.autoStartCsCloud) {
+			this.log(3, "bundledBin", "autoStartCsCloud disabled, skipping auto start")
+		}
+
+		if (hasBin && config.autoStartCsCloud) {
 			this.processOwner = "extension"
 			this.connectionSource = "bundledBinary"
 
-			this.log(3, "bundledBin", `spawn: ${this.bundledBinPath} cloud start --port ${config.port} --host 0.0.0.0`)
+			this.log(3, "bundledBin", `spawn: ${this.bundledBinPath} start --port ${config.port} --host 0.0.0.0`)
 			try {
 				await this.spawnBundledBinary(config.port)
 				this.log(3, "bundledBin", "Process spawned, waiting for server_url file to be created...")
@@ -168,7 +196,7 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 				this.log(3, "bundledBin", `Spawn failed: ${msg}`)
 			}
 
-			const url = await this.waitForServerUrlFile(5_000)
+			const url = await this.waitForServerUrlFile(this.spawnReadyTimeoutMs)
 			if (url) {
 				this.log(3, "bundledBin", `✓ server_url ready → ${url}`)
 				return url
@@ -202,9 +230,34 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 		}
 		this.log(4, "cliStatus", "No running instance detected")
 
-		// Step5: all failed
-		this.log(5, "failed", "All strategies failed")
-		throw new Error("Please run manually: csc cloud start\n Then restart the editor")
+		// Step5: auto start via CLI (no bundled binary, or bundled start failed)
+		if (config.autoStartCsCloud) {
+			this.log(5, "cliStart", `Executing CLI start: ${cscCliPath} cloud start`)
+			this.processOwner = "external"
+			this.connectionSource = "cliStart"
+			try {
+				await this.execCapture(cscCliPath, ["cloud", "start"], 30_000, true)
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err)
+				this.log(5, "cliStart", `Start command failed: ${msg}`)
+			}
+
+			const startUrl = await this.waitForServerUrlFile(this.cliStartReadyTimeoutMs)
+			if (startUrl) {
+				this.log(5, "cliStart", `✓ server_url ready → ${startUrl}`)
+				return startUrl
+			}
+			this.log(5, "cliStart", "Timed out waiting for server_url after CLI start")
+		} else {
+			this.log(5, "cliStart", "autoStartCsCloud disabled, skipping auto start")
+		}
+
+		// Step6: all failed
+		this.log(6, "failed", "All strategies failed")
+		const notRunningError = new Error("Please run manually: csc cloud start\n Then restart the editor")
+		// @ts-ignore
+		notRunningError["__IS_CS_CLOUD_NOT_RUNNING_ERROR__"] = true
+		throw notRunningError
 	}
 
 	async reconnect(): Promise<string> {
@@ -248,6 +301,7 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 			const url = await this.operationPromise
 			this.state = "running"
 			this.startupFailureIsUninstallCsc = false
+			this.startupFailureIsNotRunning = false
 			this.startWatching()
 			this.startHealthCheck()
 			this.log(0, options.logBranch, `✓ ${options.successMessage} → ${url}`)
@@ -256,6 +310,7 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 			this.state = "error"
 			this.startupFailureReason = err instanceof Error ? err.message : String(err)
 			this.startupFailureIsUninstallCsc = isUninstallCscError(err)
+			this.startupFailureIsNotRunning = isServiceNotRunningError(err)
 			this.log(0, options.logBranch, `✗ ${options.operationLabel} failed: ${this.startupFailureReason}`)
 			throw err
 		} finally {
@@ -270,6 +325,7 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 		this.state = "loading"
 		this.startupFailureReason = undefined
 		this.startupFailureIsUninstallCsc = false
+		this.startupFailureIsNotRunning = false
 		this.lastCrashReason = undefined
 		this.baseUrl = undefined
 		this.operationPromise = undefined
@@ -284,15 +340,25 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 	}
 
 	private readServerUrlFile(): string | undefined {
-		try {
-			if (!fs.existsSync(this.serverUrlPath)) return undefined
-			const content = fs.readFileSync(this.serverUrlPath, "utf-8").trim()
-			if (!content) return undefined
-			return trimTrailingSlash(content)
-		} catch (err) {
-			this.log(0, "readServerUrl", `Read failed: ${err instanceof Error ? err.message : String(err)}`)
-			return undefined
+		// First root holding a server_url file wins (cs-bridge before legacy
+		// cs-cloud, mirroring the daemon's own root choice). A file that exists
+		// but is empty belongs to the winning root, so we do not fall through
+		// to the other root and read a stale daemon's URL.
+		for (const candidate of serverUrlPaths()) {
+			try {
+				if (!fs.existsSync(candidate)) continue
+				const content = fs.readFileSync(candidate, "utf-8").trim()
+				if (!content) return undefined
+				return trimTrailingSlash(content)
+			} catch (err) {
+				this.log(
+					0,
+					"readServerUrl",
+					`Read failed at ${candidate}: ${err instanceof Error ? err.message : String(err)}`,
+				)
+			}
 		}
+		return undefined
 	}
 
 	private async waitForServerUrlFile(timeoutMs: number): Promise<string | undefined> {
@@ -306,7 +372,8 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 					return baseUrl
 				}
 			}
-			await sleep(1000)
+			const elapsed = Date.now() - start
+			await sleep(Math.min(1000, Math.max(0, timeoutMs - elapsed)))
 		}
 		return undefined
 	}
@@ -352,19 +419,29 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 	private startWatching(): void {
 		this.stopWatching()
 
-		const dir = path.dirname(this.serverUrlPath)
-		if (!fs.existsSync(dir)) {
-			this.log(0, "fileWatcher", `Directory does not exist, skipping watcher: ${dir}`)
+		// Watch every candidate root that exists so a daemon restart that
+		// migrates roots (legacy cs-cloud → cs-bridge) still surfaces as a URL
+		// change instead of a spurious stop; "stopped" requires server_url to
+		// be gone from all candidates.
+		const dirs = [...new Set(serverUrlPaths().map((candidate) => path.dirname(candidate)))].filter((dir) =>
+			fs.existsSync(dir),
+		)
+		if (dirs.length === 0) {
+			this.log(
+				0,
+				"fileWatcher",
+				`No candidate directory exists, skipping watcher: ${serverUrlPaths().join(" → ")}`,
+			)
 			return
 		}
 
-		this.log(0, "fileWatcher", `Starting watcher: ${dir}`)
-		this.watcher = fs.watch(dir, (eventType, filename) => {
+		this.log(0, "fileWatcher", `Starting watcher: ${dirs.join(", ")}`)
+		const onEvent = (eventType: string, filename: unknown) => {
 			if (filename !== "server_url") return
 
 			this.log(0, "fileWatcher", `Event: ${eventType}`)
 
-			if (eventType === "rename" && !fs.existsSync(this.serverUrlPath)) {
+			if (eventType === "rename" && serverUrlPaths().every((candidate) => !fs.existsSync(candidate))) {
 				this.log(0, "fileWatcher", "server_url deleted → cs-cloud has stopped")
 				this.handleCrashDetected("cs-cloud process has stopped")
 				return
@@ -381,15 +458,16 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 					}
 				}
 			}
-		})
+		}
+		this.watchers = dirs.map((dir) => fs.watch(dir, onEvent))
 	}
 
 	private stopWatching(): void {
-		if (this.watcher) {
+		if (this.watchers.length > 0) {
 			this.log(0, "fileWatcher", "Stopping watcher")
-			this.watcher.close()
-			this.watcher = undefined
+			this.watchers.forEach((watcher) => watcher.close())
 		}
+		this.watchers = []
 	}
 
 	private startHealthCheck(): void {
@@ -586,6 +664,10 @@ export class CsCloudService extends EventEmitter implements vscode.Disposable {
 
 function isUninstallCscError(err: unknown): boolean {
 	return typeof err === "object" && err !== null && "__IS_UNINSTALL_CSC_ERROR__" in err
+}
+
+function isServiceNotRunningError(err: unknown): boolean {
+	return typeof err === "object" && err !== null && "__IS_CS_CLOUD_NOT_RUNNING_ERROR__" in err
 }
 
 function trimTrailingSlash(value: string): string {

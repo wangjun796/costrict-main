@@ -4,6 +4,8 @@
 
 ## [1.0.6]
 
+- 同步上游 zgsm-ai/costrict 至 3.0.23（含 workspace trust 安全服务、MiniMax-M3 模型、csc cloud start 自动启动、Windows 纯 JS tar 备份回退、Cloud UI 模式稳定性等；代码补全功能按本仓库方案保留）
+
 - 新增「保留代码审查会话」设置：审查完成后可选择保留当前会话于聊天窗口，而非自动返回任务视图
 - 增强 Windows cmd 终端的 UTF-8 编码处理：组合 `chcp 65001` 与 `mode con cp select=65001`，提升中文输出稳定性
 - 更新内置 skill 索引（bundled-skills/index.json）

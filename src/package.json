@@ -85,11 +85,6 @@
 		},
 		"commands": [
 			{
-				"command": "costrict-completion.shortKeyCut",
-				"title": "%command.shortKeyCut.title%",
-				"shortTitle": "%command.shortKeyCut.title%"
-			},
-			{
 				"command": "costrict.openNewButtonClicked",
 				"title": "%command.newTask.title%",
 				"icon": "assets/images/sdd_icon.png"
@@ -535,14 +530,6 @@
 				"mac": "cmd+alt+a",
 				"win": "ctrl+alt+a",
 				"linux": "ctrl+alt+a"
-			},
-			{
-				"command": "costrict-completion.shortKeyCut",
-				"key": "alt+a",
-				"mac": "alt+a",
-				"win": "alt+a",
-				"linux": "alt+a",
-				"when": "editorTextFocus && !editorReadonly && !inlineSuggestionVisible"
 			}
 		],
 		"submenus": [
@@ -1099,10 +1086,8 @@
 		"fast-deep-equal": "^3.1.3",
 		"fast-xml-parser": "^5.0.0",
 		"fastest-levenshtein": "^1.0.16",
-		"find-process": "^2.0.0",
 		"fzf": "^0.5.2",
 		"get-folder-size": "^5.0.0",
-		"get-port": "^7.1.0",
 		"global-agent": "^3.0.0",
 		"google-auth-library": "^9.15.1",
 		"gray-matter": "^4.0.3",
@@ -1148,6 +1133,7 @@
 		"string-similarity": "^4.0.4",
 		"strip-ansi": "^7.1.0",
 		"strip-bom": "^5.0.0",
+		"tar": "^7.5.22",
 		"tiktoken": "^1.0.21",
 		"tmp": "^0.2.3",
 		"tree-sitter-wasms": "^0.1.12",

@@ -27,25 +27,9 @@
 			"please_log_in_first": "Please log in first.",
 			"login_again": "login again",
 			"login_for_full_features": "Full functionality available after login"
-		},
-		"infor": {
-			"enable_disable_function_quick_menu": "Enable/Disable \"Quick Menu\" and \"Auto Completion\""
 		}
 	},
 	"login_url_copied": "Login URL copied to clipboard",
-	"button": {
-		"enable_function_quick_menu": "Enable Quick Menu",
-		"disable": "Disable ",
-		"enable": "Enable ",
-		"enable_completion": "Enable Auto Completion",
-		"enable_quick_menu": "Enable Quick Menu",
-		"disable_completion": "Disable Auto Completion",
-		"disable_quick_menu": "Disable Quick Menu"
-	},
-	"function": {
-		"completion": "Auto Completion",
-		"quick_menu": "Quick Menu"
-	},
 	"command": {
 		"explain": {
 			"name": "Explain Code",
@@ -240,6 +224,10 @@
 			"title": "Service startup encountered a problem",
 			"descRetry": "The backend service failed to start. Please wait a moment, we will automatically try to recover.",
 			"descNoCsc": "csc was not detected. Please install and start ssdAgent Cloud as prompted.",
+			"titleNotRunning": "ssdAgent Cloud is not running",
+			"descNotRunning": "cs-cloud is installed but not running, and automatic startup has not completed yet. Start it manually with the command below, or wait for the automatic retry.",
+			"manualCommand": "csc cloud start",
+			"technicalDetails": "Technical details",
 			"startupFailed": "cs-cloud failed to start",
 			"cscNotInstalled": "csc is not installed",
 			"restart": "Restart",
